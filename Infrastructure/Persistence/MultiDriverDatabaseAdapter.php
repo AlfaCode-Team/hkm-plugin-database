@@ -199,6 +199,10 @@ final class MultiDriverDatabaseAdapter implements DatabasePort
             return "{$insert} ON DUPLICATE KEY UPDATE {$set}";
         }
 
+        if ($driver === 'sqlsrv') {
+            return $this->compileMerge($table, $columns, $conflictColumns, $updateColumns);
+        }
+
         // PostgreSQL & SQLite — standard ON CONFLICT.
         $target = implode(', ', array_map($this->quoteId(...), $conflictColumns));
 
@@ -211,6 +215,71 @@ final class MultiDriverDatabaseAdapter implements DatabasePort
             $updateColumns,
         ));
         return "{$insert} ON CONFLICT ({$target}) DO UPDATE SET {$set}";
+    }
+
+    /**
+     * Compile the SQL Server form of an upsert.
+     *
+     * SQL Server has neither `ON DUPLICATE KEY UPDATE` nor `ON CONFLICT`, so
+     * the only portable spelling is MERGE — and MERGE has one trap worth
+     * naming: without `WITH (HOLDLOCK)` the match and the insert are two
+     * separate reads, so two sessions upserting the same key can both decide
+     * "not matched" and the second one fails on the unique index. The hint is
+     * what makes this atomic, and it is the documented fix.
+     *
+     * The source row is a one-row VALUES list, so every placeholder appears
+     * exactly ONCE in the statement — the UPDATE and the INSERT both read it
+     * back off the source alias. Repeating a named placeholder would break
+     * under native prepares.
+     *
+     * @param string[] $columns
+     * @param string[] $conflictColumns
+     * @param string[] $updateColumns
+     */
+    private function compileMerge(string $table, array $columns, array $conflictColumns, array $updateColumns): string
+    {
+        if ($conflictColumns === []) {
+            throw new \InvalidArgumentException(
+                'An upsert on SQL Server needs at least one conflict column to match on.',
+            );
+        }
+
+        $source = implode(', ', array_map(
+            static fn (string $c): string => ':' . $c,
+            $columns,
+        ));
+        $sourceCols = implode(', ', array_map($this->quoteId(...), $columns));
+
+        $on = implode(' AND ', array_map(
+            fn (string $c): string => "t.{$this->quoteId($c)} = s.{$this->quoteId($c)}",
+            $conflictColumns,
+        ));
+
+        $insertCols = implode(', ', array_map($this->quoteId(...), $columns));
+        $insertVals = implode(', ', array_map(
+            fn (string $c): string => "s.{$this->quoteId($c)}",
+            $columns,
+        ));
+
+        $matched = '';
+
+        if ($updateColumns !== []) {
+            $set = implode(', ', array_map(
+                fn (string $c): string => "t.{$this->quoteId($c)} = s.{$this->quoteId($c)}",
+                $updateColumns,
+            ));
+            $matched = " WHEN MATCHED THEN UPDATE SET {$set}";
+        }
+
+        // A MERGE with only a WHEN NOT MATCHED arm is valid, and is how
+        // insert-if-absent ($updateColumns === []) is expressed here.
+        // The trailing semicolon is REQUIRED: MERGE is the one statement
+        // SQL Server refuses to parse without it.
+        return "MERGE INTO {$this->quoteId($table)} WITH (HOLDLOCK) AS t"
+            . " USING (VALUES ({$source})) AS s ({$sourceCols})"
+            . " ON {$on}"
+            . $matched
+            . " WHEN NOT MATCHED THEN INSERT ({$insertCols}) VALUES ({$insertVals});";
     }
 
     /** Quote a table/column identifier for the active driver. */
